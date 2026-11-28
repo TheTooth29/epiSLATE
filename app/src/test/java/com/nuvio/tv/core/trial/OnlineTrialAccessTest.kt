@@ -15,6 +15,9 @@ class OnlineTrialAccessTest {
     private val start = 1_000_000L
     private var duration = TrialPolicy.DURATION_MS
     private var serverNow = start
+    private var customNegotiated = false
+    private var customMarker: String? = null
+    private var replyOverride: ((JSONObject) -> Unit)? = null
     private val context = mockk<Context>()
     private val prefs = mockk<SharedPreferences>()
     init {
@@ -27,9 +30,12 @@ class OnlineTrialAccessTest {
     }
     private fun access() = OnlineTrialAccess(context, { elapsed }) { _, _ ->
         if (!available) throw java.io.IOException()
-        JSONObject().put("activated_at", start / 1000)
+        TrialServerReply(JSONObject().put("activated_at", start / 1000)
             .put("expires_at", (start + duration) / 1000)
-            .put("server_time", serverNow / 1000).put("status", status)
+            .put("server_time", serverNow / 1000).put("status", status).apply {
+                customMarker?.let { put("deadline_policy", it) }
+                replyOverride?.invoke(this)
+            }, customNegotiated)
     }
     @Test fun startsOnlyAfterOnlineRedemptionAndRequiresRevalidationAfterRestart() {
         val access = access()
@@ -67,6 +73,78 @@ class OnlineTrialAccessTest {
         assertEquals(TrialStatus.ACTIVE, updatedSession.snapshot().status)
         assertEquals(start + duration, updatedSession.snapshot().expiresAt)
         assertTrue(redeemed)
+    }
+    @Test fun customDeadlineRestoresExpiredInstallationAndSurvivesRestartWithoutNewCodeOrWrites() {
+        duration = TrialPolicy.LEGACY_DURATION_MS
+        val access = access()
+        assertEquals(RedemptionResult.ACTIVATED, access.redeem("123456"))
+        serverNow = start + duration
+        elapsed += 51_000
+        access.refresh()
+        assertEquals(TrialStatus.EXPIRED, access.snapshot().status)
+        duration = 9L * 24 * 60 * 60 * 1000 + 3_600_000
+        customNegotiated = true; customMarker = "custom-v1"
+        clearMocks(prefs, answers = false)
+        elapsed += 51_000
+        access.refresh()
+        assertEquals(TrialStatus.ACTIVE, access.snapshot().status)
+        assertEquals(start + duration, access.snapshot().expiresAt)
+        assertEquals(duration - TrialPolicy.LEGACY_DURATION_MS, access.snapshot().remainingMs)
+        val restarted = access()
+        restarted.refresh()
+        assertEquals(TrialStatus.ACTIVE, restarted.snapshot().status)
+        assertEquals(start + duration, restarted.snapshot().expiresAt)
+        assertTrue(redeemed)
+        verify(exactly = 0) { prefs.edit() }
+    }
+    @Test fun customDeadlineRequiresBothCurrentNegotiationAndExactServerMarker() {
+        duration = 9L * 24 * 60 * 60 * 1000
+        for ((negotiated, marker) in listOf(false to "custom-v1", true to null, true to "custom-v2")) {
+            redeemed = false; customNegotiated = negotiated; customMarker = marker
+            val access = access()
+            assertEquals(RedemptionResult.NETWORK_ERROR, access.redeem("123456"))
+            assertEquals(TrialStatus.NEEDS_CODE, access.snapshot().status)
+            assertFalse(redeemed)
+        }
+    }
+    @Test fun customOptInCannotLeakAcrossSubsequentLegacyRequests() {
+        duration = 9L * 24 * 60 * 60 * 1000
+        customNegotiated = true; customMarker = "custom-v1"
+        val access = access(); access.redeem("123456")
+        customNegotiated = false
+        elapsed += 51_000; access.refresh()
+        assertEquals(TrialStatus.CONNECTION_REQUIRED, access.snapshot().status)
+        duration = TrialPolicy.DURATION_MS; customMarker = null
+        elapsed += 51_000; access.refresh()
+        assertEquals(TrialStatus.ACTIVE, access.snapshot().status)
+    }
+    @Test fun malformedCustomTimestampsNeverUnlockOrWriteActivation() {
+        duration = 9L * 24 * 60 * 60 * 1000
+        customNegotiated = true; customMarker = "custom-v1"
+        for ((field, value) in listOf(
+            "expires_at" to Long.MAX_VALUE, "expires_at" to -1L,
+            "expires_at" to start / 1000, "expires_at" to start / 1000 - 1,
+            "expires_at" to "123456789", "expires_at" to 1234.5,
+            "activated_at" to 0L, "activated_at" to Long.MAX_VALUE,
+            "server_time" to start / 1000 - 1, "server_time" to Long.MAX_VALUE,
+            "server_time" to "1000", "status" to "unknown"
+        )) {
+            redeemed = false
+            replyOverride = { it.put(field, value) }
+            val access = access()
+            assertEquals("$field=$value", RedemptionResult.NETWORK_ERROR, access.redeem("123456"))
+            assertFalse(redeemed)
+        }
+    }
+    @Test fun customDeadlineNeverOverridesRevocationOrActualExpiration() {
+        duration = 9L * 24 * 60 * 60 * 1000
+        customNegotiated = true; customMarker = "custom-v1"
+        val access = access(); access.redeem("123456")
+        elapsed += 51_000; status = "revoked"; access.refresh()
+        assertEquals(TrialStatus.EXPIRED, access.snapshot().status)
+        elapsed += 51_000; status = "active"; serverNow = start + duration; access.refresh()
+        assertEquals(TrialStatus.EXPIRED, access.snapshot().status)
+        assertEquals(0L, access.snapshot().remainingMs)
     }
     @Test fun unavailableNetworkBlocksNewSessionsWithoutReportingExpiration() {
         val access = access(); access.redeem("123456")

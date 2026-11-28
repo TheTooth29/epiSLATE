@@ -14,11 +14,14 @@ import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import javax.net.ssl.HttpsURLConnection
 
+/** Per-request negotiation; an old server or later fallback cannot inherit a previous opt-in. */
+internal data class TrialServerReply(val body: JSONObject, val customDeadlineNegotiated: Boolean = false)
+
 /** The installation private key never leaves Android Keystore. No server secret is in the APK. */
 internal class OnlineTrialAccess(
     context: Context,
     private val elapsedNow: () -> Long = SystemClock::elapsedRealtime,
-    private val transport: ((String, String) -> JSONObject)? = null
+    private val transport: ((String, String) -> TrialServerReply)? = null
 ) {
     private val prefs = context.getSharedPreferences("epislate_online_trial", Context.MODE_PRIVATE)
     private val alias = "epislate_trial_installation_v1"
@@ -52,7 +55,10 @@ internal class OnlineTrialAccess(
         if (!TrialPolicy.isCodeFormatValid(code)) return RedemptionResult.INVALID_CODE
         return try {
             val reply = request("redeem", code)
-            if (reply.optString("status") != "active") return RedemptionResult.ALREADY_STARTED
+            if (reply.body.optString("status") != "active") {
+                require(reply.body.optString("status") in setOf("expired", "revoked"))
+                return RedemptionResult.ALREADY_STARTED
+            }
             accept(reply)
             if (!prefs.edit().putBoolean("redeemed", true).commit()) {
                 checkedAt = -1
@@ -69,16 +75,31 @@ internal class OnlineTrialAccess(
         } catch (_: Exception) { RedemptionResult.NETWORK_ERROR }
     }
 
-    @Synchronized private fun accept(reply: JSONObject) {
-        val start = reply.getLong("activated_at") * 1000
-        end = reply.getLong("expires_at") * 1000
-        serverTime = reply.getLong("server_time") * 1000
-        require(TrialPolicy.validRecord(start, end) && serverTime >= start)
-        state = if (reply.getString("status") == "active" && serverTime < end) TrialStatus.ACTIVE else TrialStatus.EXPIRED
+    @Synchronized private fun accept(reply: TrialServerReply) {
+        val body = reply.body
+        fun milliseconds(key: String): Long {
+            val value = body.get(key)
+            require(value is Int || value is Long)
+            val seconds = (value as Number).toLong()
+            require(seconds > 0 && seconds <= Long.MAX_VALUE / 1000)
+            return seconds * 1000
+        }
+        val start = milliseconds("activated_at")
+        val nextEnd = milliseconds("expires_at")
+        val nextServerTime = milliseconds("server_time")
+        require(nextEnd > start && nextServerTime >= start)
+        require(TrialPolicy.validRecord(start, nextEnd) ||
+            (reply.customDeadlineNegotiated && body.opt("deadline_policy") == "custom-v1"))
+        val status = body.getString("status")
+        require(status in setOf("active", "expired", "revoked"))
+        // Validate the whole authenticated reply before replacing a previously accepted deadline.
+        end = nextEnd
+        serverTime = nextServerTime
+        state = if (status == "active" && serverTime < end) TrialStatus.ACTIVE else TrialStatus.EXPIRED
         checkedAt = elapsedNow()
     }
 
-    private fun request(action: String, code: String = ""): JSONObject {
+    private fun request(action: String, code: String = ""): TrialServerReply {
         transport?.let { return it(action, code) }
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         if (!store.containsAlias(alias)) {
@@ -98,16 +119,17 @@ internal class OnlineTrialAccess(
         val challengeReply = post("challenge", JSONObject().put("public_key", jwk).put("action", action))
         val challenge = challengeReply.getString("challenge")
         val build = TrialBuildReport.negotiate(challengeReply, TrialBuildReport.current())
+        val customDeadlines = TrialBuildReport.negotiateCustomDeadlines(challengeReply, build)
         val der = Signature.getInstance("SHA256withECDSA").apply {
             initSign(store.getKey(alias, null) as java.security.PrivateKey)
-            update(TrialBuildReport.message(challenge, action, code, build).toByteArray(Charsets.UTF_8))
+            update(TrialBuildReport.message(challenge, action, code, build, customDeadlines).toByteArray(Charsets.UTF_8))
         }.sign()
         val signature = TrialSignature.p1363(der).joinToString("") { "%02x".format(it.toInt() and 255) }
-        return post(action, JSONObject().put("public_key", jwk).put("challenge", challenge)
+        return TrialServerReply(post(action, JSONObject().put("public_key", jwk).put("challenge", challenge)
             .put("signature", signature).apply {
                 if (action == "redeem") put("code", code)
-                build?.attach(this)
-            })
+                build?.attach(this, customDeadlines)
+            }), customDeadlines)
     }
 
     private fun post(path: String, body: JSONObject): JSONObject {
