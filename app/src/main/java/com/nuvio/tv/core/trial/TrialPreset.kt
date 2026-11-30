@@ -84,6 +84,7 @@ class TrialPreset @Inject constructor(
         }
         if (marker.getBoolean("v1_applied", false)) {
             applyDiscoverCatalogSources(marker)
+            applyNewReleasesCatalogSources(marker)
             applyNewReleasesMovieOrder(marker)
             applyAddonDisplayName(marker)
             return@withContext
@@ -115,8 +116,33 @@ class TrialPreset @Inject constructor(
         onboarding.setHasSeenAuthQrOnFirstLaunch(true)
         check(marker.edit().putBoolean("v1_applied", true).commit())
         applyDiscoverCatalogSources(marker)
+        applyNewReleasesCatalogSources(marker)
         applyNewReleasesMovieOrder(marker)
         applyAddonDisplayName(marker)
+    }
+
+    private suspend fun applyNewReleasesCatalogSources(marker: android.content.SharedPreferences) {
+        val migration = "new_releases_catalogs_20261130_applied"
+        if (marker.getBoolean(migration, false)) return
+        val preset = context.assets.open("trial-preset.json").bufferedReader().use { JSONObject(it.readText()) }
+        if (preset.optString("newReleasesCatalogsRevision") != "2026-11-30") return
+        val folderId = "folder-bc-734b38fd11b8"
+        val replacement = collections.importFromJson(preset.getJSONArray("collections").toString())
+            .first { it.id == TrialContentPolicy.DISCOVER }.folders.first { it.id == folderId }
+        val sources = replacement.sources.map { it as? AddonCatalogCollectionSource }
+        require(sources.map { it?.type to it?.catalogId } == listOf(
+            "movie" to "mdblist.246408",
+            "series" to "mdblist.246409",
+            "series" to "mdblist.246416"
+        )) { "Trial New Releases preset must contain its three approved catalogs in order" }
+        // Replace only this folder's sources in the existing primary profile. Do not
+        // re-import the homepage, recreate the profile, or reset watched/progress data.
+        collections.updateFolderSources(TrialContentPolicy.DISCOVER, mapOf(folderId to replacement), profileId = 1)
+        layout.addDisabledHomeCatalogKeys(sources.map { source ->
+            requireNotNull(source)
+            homeCatalogKey(source.addonId, source.type, source.catalogId)
+        }, profileId = 1)
+        check(marker.edit().putBoolean(migration, true).commit())
     }
 
     private suspend fun applyNewReleasesMovieOrder(marker: android.content.SharedPreferences) {
