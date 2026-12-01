@@ -1637,6 +1637,15 @@ class PlayerSettingsDataStore @Inject constructor(
     suspend fun setExoChaptersEnabled(enabled: Boolean) { store().edit { it[exoChaptersEnabledKey] = enabled } }
 
     // Subtitle styles
+    /** Called only by the one-time primary Trial migration; unrelated settings remain intact. */
+    suspend fun applyTrialForcedSubtitleDefaults(profileId: Int) {
+        store(profileId).edit { prefs ->
+            prefs[subtitlePreferredLanguageKey] = "none"
+            prefs.remove(subtitleSecondaryLanguageKey)
+            prefs[subtitleUseForcedSubtitlesKey] = true
+        }
+    }
+
     suspend fun setSubtitlePreferredLanguage(language: String) { store().edit { it[subtitlePreferredLanguageKey] = normalizeSelectableLanguageCode(language.ifBlank { SubtitleLanguageOption.DEVICE }) } }
     suspend fun setSubtitleSecondaryLanguage(language: String?) {
         store().edit { prefs ->

@@ -98,8 +98,13 @@ class AddonPreferences @Inject constructor(
     suspend fun addAddon(url: String): Boolean {
            val active = profileManager.activeProfile
            if (active != null && !active.isPrimary && active.usesPrimaryAddons) return false
+        return addAddonForProfile(url, effectiveProfileId())
+    }
+
+    /** Additive explicit-profile setup; never replaces another profile's installed add-ons. */
+    suspend fun addAddonForProfile(url: String, profileId: Int): Boolean {
         var changed = false
-        store().edit { preferences ->
+        store(profileId).edit { preferences ->
             val current = getCurrentList(preferences)
             val normalizedUrl = canonicalizeUrl(url)
             if (current.any { canonicalizeUrl(it).equals(normalizedUrl, ignoreCase = true) }) return@edit
