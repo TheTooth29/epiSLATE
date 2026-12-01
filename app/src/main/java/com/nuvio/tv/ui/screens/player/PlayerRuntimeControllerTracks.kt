@@ -1666,7 +1666,9 @@ internal fun PlayerRuntimeController.tryAutoSelectPreferredSubtitleFromAvailable
             primaryTarget
         primaryTarget == null &&
             selectedAudioTrack != null &&
-            selectedAudioMatchesResolvedPreferredAudio(selectedAudioTrack) ->
+            (selectedAudioMatchesResolvedPreferredAudio(selectedAudioTrack) ||
+                com.nuvio.tv.core.trial.TrialSubtitlePolicy.forcedOnlyWhenOff(
+                    com.nuvio.tv.BuildConfig.TRIAL_ENABLED, state.subtitleStyle.preferredLanguage, useForcedSubtitles)) ->
             selectedAudioLanguageTarget(selectedAudioTrack)
         else -> null
     }
@@ -1931,7 +1933,13 @@ internal fun PlayerRuntimeController.startFrameRateProbe(
 
 internal fun PlayerRuntimeController.applySubtitlePreferences(preferred: String, secondary: String?) {
     if (isUserExplicitSubtitleSelection) return
+    val state = _uiState.value
+    val selectedForced = state.subtitleTracks.getOrNull(state.selectedSubtitleTrackIndex)?.isForced == true ||
+        state.selectedAddonSubtitle?.let(::addonSubtitleIsForced) == true
+    val keepForced = com.nuvio.tv.core.trial.TrialSubtitlePolicy.keepSelectedForced(
+        com.nuvio.tv.BuildConfig.TRIAL_ENABLED, preferred, state.subtitleStyle.useForcedSubtitles, selectedForced)
     if (isUsingMpvEngine()) {
+        if (keepForced) return // MPV's language=none otherwise clears sid and sub-visibility.
         mpvView?.applySubtitleLanguagePreferences(preferred, secondary)
         if (preferred == "none") {
             mpvView?.disableSubtitles()
@@ -1949,7 +1957,7 @@ internal fun PlayerRuntimeController.applySubtitlePreferences(preferred: String,
         val builder = player.trackSelectionParameters.buildUpon()
 
         if (preferred == "none") {
-            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !keepForced)
             builder.setPreferredTextLanguage(null)
         } else {
             val userDisabledSubtitles = autoSubtitleSelected &&

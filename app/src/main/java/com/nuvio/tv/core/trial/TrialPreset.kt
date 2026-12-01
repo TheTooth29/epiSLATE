@@ -39,7 +39,8 @@ class TrialPreset @Inject constructor(
     private val streamBadges: StreamBadgeSettingsDataStore,
     private val addonPreferences: AddonPreferences,
     private val liveTvPreferences: com.nuvio.tv.livetv.data.LiveTvPreferences,
-    private val trailerSettings: TrailerSettingsDataStore
+    private val trailerSettings: TrailerSettingsDataStore,
+    private val playerSettings: PlayerSettingsDataStore
 ) {
     suspend fun prepare() = withContext(Dispatchers.IO) {
         if (!BuildConfig.TRIAL_ENABLED) return@withContext
@@ -82,10 +83,16 @@ class TrialPreset @Inject constructor(
             }
             check(marker.edit().putBoolean("sidebar_defaults_v1_applied", true).commit())
         }
+        if (!marker.getBoolean("forced_subtitles_only_v1_applied", false)) {
+            playerSettings.applyTrialForcedSubtitleDefaults(profileId = 1)
+            check(marker.edit().putBoolean("forced_subtitles_only_v1_applied", true).commit())
+        }
         if (marker.getBoolean("v1_applied", false)) {
             applyDiscoverCatalogSources(marker)
+            applyNewReleasesCatalogSources(marker)
             applyNewReleasesMovieOrder(marker)
             applyAddonDisplayName(marker)
+            applyStreamProviders(marker)
             return@withContext
         }
         val preset = context.assets.open("trial-preset.json").bufferedReader().use { JSONObject(it.readText()) }
@@ -115,8 +122,34 @@ class TrialPreset @Inject constructor(
         onboarding.setHasSeenAuthQrOnFirstLaunch(true)
         check(marker.edit().putBoolean("v1_applied", true).commit())
         applyDiscoverCatalogSources(marker)
+        applyNewReleasesCatalogSources(marker)
         applyNewReleasesMovieOrder(marker)
         applyAddonDisplayName(marker)
+        applyStreamProviders(marker)
+    }
+
+    private suspend fun applyNewReleasesCatalogSources(marker: android.content.SharedPreferences) {
+        val migration = "new_releases_catalogs_20261130_applied"
+        if (marker.getBoolean(migration, false)) return
+        val preset = context.assets.open("trial-preset.json").bufferedReader().use { JSONObject(it.readText()) }
+        if (preset.optString("newReleasesCatalogsRevision") != "2026-11-30") return
+        val folderId = "folder-bc-734b38fd11b8"
+        val replacement = collections.importFromJson(preset.getJSONArray("collections").toString())
+            .first { it.id == TrialContentPolicy.DISCOVER }.folders.first { it.id == folderId }
+        val sources = replacement.sources.map { it as? AddonCatalogCollectionSource }
+        require(sources.map { it?.type to it?.catalogId } == listOf(
+            "movie" to "mdblist.246408",
+            "series" to "mdblist.246409",
+            "series" to "mdblist.246416"
+        )) { "Trial New Releases preset must contain its three approved catalogs in order" }
+        // Replace only this folder's sources in the existing primary profile. Do not
+        // re-import the homepage, recreate the profile, or reset watched/progress data.
+        collections.updateFolderSources(TrialContentPolicy.DISCOVER, mapOf(folderId to replacement), profileId = 1)
+        layout.addDisabledHomeCatalogKeys(sources.map { source ->
+            requireNotNull(source)
+            homeCatalogKey(source.addonId, source.type, source.catalogId)
+        }, profileId = 1)
+        check(marker.edit().putBoolean(migration, true).commit())
     }
 
     private suspend fun applyNewReleasesMovieOrder(marker: android.content.SharedPreferences) {
@@ -136,6 +169,31 @@ class TrialPreset @Inject constructor(
             .first { it.id == TrialContentPolicy.DISCOVER }.folders.filter { it.id in ids }.associateBy { it.id }
         require(updated.keys == ids && updated.values.all { it.sources.isNotEmpty() })
         collections.updateFolderSources(TrialContentPolicy.DISCOVER, updated, profileId = 1)
+        check(marker.edit().putBoolean(migration, true).commit())
+    }
+
+    private suspend fun applyStreamProviders(marker: android.content.SharedPreferences) {
+        val migration = "stream_providers_4k_20261201_applied"
+        if (marker.getBoolean(migration, false)) return
+        val preset = context.assets.open("trial-preset.json").bufferedReader().use { JSONObject(it.readText()) }
+        require(preset.optString("streamProvidersRevision") == "2026-12-01") { "Trial stream preset revision missing" }
+        val providers = preset.getJSONArray("streamProviders")
+        require(providers.length() == 2)
+        val labels = (0 until providers.length()).map { providers.getJSONObject(it).getString("displayName") }
+        require(labels == listOf("1080p", "4K")) { "Trial stream groups must be 1080p and 4K" }
+        for (i in 0 until providers.length()) {
+            val provider = providers.getJSONObject(i)
+            val url = provider.getString("addonUrl").removeSuffix("/manifest.json")
+            require(url.startsWith("https://"))
+            if (url !in addonPreferences.installedAddonUrlsForProfile(1)) {
+                // Keep an established Trial usable if the new provider is temporarily offline.
+                // Leave the marker pending so a later startup retries the additive install.
+                if (addons.fetchAddon(url) !is NetworkResult.Success) return
+                addonPreferences.addAddonForProfile(url, profileId = 1)
+            }
+            addonPreferences.setUserSetName(url, labels[i], profileId = 1)
+        }
+        streamBadges.setShowAddonLogo(false, profileId = 1)
         check(marker.edit().putBoolean(migration, true).commit())
     }
 
